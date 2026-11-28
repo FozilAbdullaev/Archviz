@@ -54,16 +54,29 @@ THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
-const CFG = await (await fetch('scene.json', { cache: 'no-store' })).json();   // written by the export script
+const Q = new URLSearchParams(location.search);
+// Rooms: each one is its own bake (scene.json + GLB + lightmaps + env) in its folder, written by the export script.
+// Doors link them (three.js coords: x, y up, z = -blender y): box = the door leaf, to = the room behind it,
+// arrive = [x, y, z, yaw deg] where you stand in THIS room when you come in through this door.
+const ROOMS = {
+  // bedroom door: leaf x 6.06-6.11, y 0-2.38, z -2.49..-1.65 (measured by raycasts on the baked scene)
+  bedroom: { dir: '', title: 'Спальня', doors: [
+    { box: [[5.95, 0.0, -2.52], [6.16, 2.40, -1.62]], to: 'hall', arrive: [5.2, 0, -2.07, 90] } ] },
+  // hall: the pedimented door at the east end of the cross hall (Max Object18734545759276, render 15), leaf + casing
+  // x 3.01-3.39, y 0-2.71, z -0.72..0.55
+  hall: { dir: 'hall/', title: 'Холл', doors: [
+    { box: [[2.95, 0.0, -0.62], [3.40, 2.40, 0.45]], to: 'bedroom', arrive: [2.4, 0, -0.08, 90] } ] },
+};
+const ROOM_IDS = Object.keys(ROOMS);
 // every scene file gets ?v=<export time>: the Quest browser otherwise keeps serving the old GLB / lightmaps
-const VER = u => /^(https?:|blob:|data:)/.test(u) || !CFG.version ? u : u + (u.includes('?') ? '&' : '?') + 'v=' + CFG.version;
-const EYE = 1.6, RADIUS = 0.25;
+let curVer = '';
+const VER = u => /^(https?:|blob:|data:)/.test(u) || !curVer ? u : u + (u.includes('?') ? '&' : '?') + 'v=' + curVer;
+const EYE = 1.6, RADIUS = 0.25, STEP = 0.4;   // STEP: highest ledge you walk up (stair risers)
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;   // AgX read flat and pastel next to the renders
-renderer.toneMappingExposure = CFG.exposure;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.xr.enabled = true;
 renderer.xr.setFoveation(0.5);
@@ -80,26 +93,12 @@ scene.add(rig);
 const bar = document.querySelector('#bar i'), status = document.getElementById('status');
 const manager = new THREE.LoadingManager();
 manager.setURLModifier(VER);
-manager.onProgress = (url, done, total) => { bar.style.width = (100 * done / total) + '%'; };
 
-// reflections: Cycles panorama from the middle of the room, used for specular only (light comes from lightmaps)
 const pmrem = new THREE.PMREMGenerator(renderer);
-const envTex = await new RGBELoader(manager).loadAsync(CFG.env);
-envTex.mapping = THREE.EquirectangularReflectionMapping;
-const envMap = pmrem.fromEquirectangular(envTex).texture;
-envTex.dispose();
-if (CFG.sky) {                       // sky behind the windows (same HDRI and rotation as the bake)
-  const sky = await new RGBELoader(manager).loadAsync(CFG.sky);
-  sky.mapping = THREE.EquirectangularReflectionMapping;
-  scene.background = sky;
-  scene.backgroundRotation.set(0, THREE.MathUtils.degToRad(CFG.skyRotation || 0), 0);
-  scene.backgroundIntensity = CFG.skyIntensity ?? 1;
-}
-
 const tl = new THREE.TextureLoader(manager);
 // 8192 lightmaps are ~1 GB of GPU memory with mips: full size on desktop, halved on the Quest / phones
 // (or where the GPU cannot hold them); ?lm=full or ?lm=half overrides
-const LM_Q = new URLSearchParams(location.search).get('lm');
+const LM_Q = Q.get('lm');
 const LM_HALF = LM_Q ? LM_Q === 'half'
   : /OculusBrowser|Quest|Android|iPhone|iPad/i.test(navigator.userAgent) || renderer.capabilities.maxTextureSize < 8192;
 async function loadLightmap(f) {
@@ -113,16 +112,8 @@ async function loadLightmap(f) {
   const t = new THREE.Texture(bmp); t.needsUpdate = true;
   return t;
 }
-const lightmaps = await Promise.all(CFG.lightmaps.map(async f => {
-  const t = await loadLightmap(f);
-  t.flipY = false; t.channel = 1; t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 4;
-  return t;
-}));
-
 const draco = new DRACOLoader().setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/draco/gltf/');
-const gltf = await new GLTFLoader(manager).setDRACOLoader(draco).loadAsync(CFG.model);
-const colliders = [];
+const gltfLoader = new GLTFLoader(manager).setDRACOLoader(draco);
 // lightmap texels carry an extra gamma 2.2 (more precision in the dark), the env map gives reflections only;
 // faces too thin to own a lightmap texel carry their light in COLOR_0 (same encoding, rgb = 0 elsewhere)
 // bicubic B-spline lightmap lookup (4 bilinear taps): bilinear shows the texel grid as stair-stepped shadow edges
@@ -145,15 +136,15 @@ const LM_CHUNK = THREE.ShaderChunk.lights_fragment_maps
   .replace('iblIrradiance += getIBLIrradiance( geometryNormal );', '');
 // box-projected reflections: env.hdr was rendered from one point, so a plain env map reflects the room at infinity
 // (wrong place on mirrors, glass, metal, floor); intersecting the reflected ray with the room box fixes the parallax
-const EB = CFG.envBox || [[0.508, 0.0, -7.675], [6.158, 3.65, -0.625]];
-const EP = CFG.envPos || [3.333, 1.3, -4.15];
-const v3 = a => `vec3( ${a.map(x => x.toFixed(4)).join(', ')} )`;
+// (uniforms: each room has its own box and panorama point)
+const BOX = { min: { value: new THREE.Vector3() }, max: { value: new THREE.Vector3() }, pos: { value: new THREE.Vector3() } };
 const BOX_FN = `
 varying vec3 vBoxPos;
+uniform vec3 uBoxMin, uBoxMax, uBoxPos;
 vec3 boxProject( vec3 v ) {
-  vec3 rmax = ( ${v3(EB[1])} - vBoxPos ) / v, rmin = ( ${v3(EB[0])} - vBoxPos ) / v;
+  vec3 rmax = ( uBoxMax - vBoxPos ) / v, rmin = ( uBoxMin - vBoxPos ) / v;
   vec3 r = max( rmax, rmin ); float t = min( min( r.x, r.y ), r.z );
-  return t > 0.0 ? vBoxPos + v * t - ${v3(EP)} : v;
+  return t > 0.0 ? vBoxPos + v * t - uBoxPos : v;
 }
 `;
 const ENV_CHUNK = BOX_FN + THREE.ShaderChunk.envmap_physical_pars_fragment
@@ -202,6 +193,7 @@ function patch(m, kind) {     // kind: 'baked' | 'glass' | 'plain'
     vs = vs.replace('#include <common>', '#include <common>\nvarying vec3 vBoxPos;')
            .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvBoxPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
     fs = fs.replace('#include <envmap_physical_pars_fragment>', ENV_CHUNK);
+    shader.uniforms.uBoxMin = BOX.min; shader.uniforms.uBoxMax = BOX.max; shader.uniforms.uBoxPos = BOX.pos;
     // camera white balance: the bake (warm LEDs, warm bounce) came out far yellower than the Corona renders
     shader.uniforms.uWB = WB;
     fs = fs.replace('#include <common>', '#include <common>\nuniform vec3 uWB;')
@@ -223,8 +215,33 @@ function patch(m, kind) {     // kind: 'baked' | 'glass' | 'plain'
   };
   m.customProgramCacheKey = () => 'p_' + kind + (m.userData.fab || m.userData.sat !== undefined ? '_' + m.name : '');
 }
-const mirrors = [];
-const lmMats = new Map();     // glTF shares one material between the atlases: one copy per lightmap, or the last one wins
+// ---------- rooms: load / unload / enter ----------
+let room = null;          // { name, cfg, group, colliders, mirrors, reflectors, doors, envMap, sky, lightmaps }
+async function loadRoom(name) {
+  const dir = ROOMS[name].dir;
+  const cfg = await (await fetch(dir + 'scene.json', { cache: 'no-store' })).json();   // written by the export script
+  curVer = cfg.version || '';
+  bar.style.width = '0%'; vrBar(0);
+  // reflections: Cycles panorama from the middle of the room, used for specular only (light comes from lightmaps)
+  const envTex = await new RGBELoader(manager).loadAsync(dir + cfg.env);
+  envTex.mapping = THREE.EquirectangularReflectionMapping;
+  const envMap = pmrem.fromEquirectangular(envTex).texture;
+  envTex.dispose();
+  let sky = null;
+  if (cfg.sky) {                       // sky behind the windows (same HDRI and rotation as the bake)
+    sky = await new RGBELoader(manager).loadAsync(dir + cfg.sky);
+    sky.mapping = THREE.EquirectangularReflectionMapping;
+  }
+  const lightmaps = await Promise.all(cfg.lightmaps.map(async f => {
+    const t = await loadLightmap(dir + f);
+    t.flipY = false; t.channel = 1; t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    return t;
+  }));
+  const gltf = await gltfLoader.loadAsync(dir + cfg.model);
+  const BED = name === 'bedroom';      // the material fixes below were matched on the bedroom renders only
+  const colliders = [], mirrors = [];
+  const lmMats = new Map();     // glTF shares one material between the atlases: one copy per lightmap, or the last one wins
 gltf.scene.traverse(o => {
   if (!o.isMesh) return;
   const lm = o.userData.lm ?? (o.parent && o.parent.userData.lm);
@@ -238,24 +255,26 @@ gltf.scene.traverse(o => {
     o.material = Array.isArray(o.material) ? mats : mats[0];
   }
   for (const m of mats) {
-    if (/^Wall_Mirror|^Mirror_Regal/.test(m.name)) mirrors.push(o);
+    if (/^Wall_Mirror|^Mirror_Regal/.test(m.name) || (cfg.mirrors && new RegExp(cfg.mirrors).test(m.name))) mirrors.push(o);
     if (/^LED_Cove_LIGHT/.test(m.name)) o.visible = false;   // the strips sit hidden in pockets: only their light (baked) shows
     if (m.userData.done) continue;                           // tints multiply: once per material
     m.userData.done = true;
     m.envMap = envMap;
-    m.envMapIntensity = CFG.reflections;
+    m.envMapIntensity = cfg.reflections;
     const glass = /glass/i.test(m.name) && m.transparent;
     if (lm !== undefined && lm >= 0 && o.geometry.attributes.uv1) {
       m.lightMap = lightmaps[lm];
-      m.lightMapIntensity = CFG.lightmapScale * Math.PI;
+      m.lightMapIntensity = cfg.lightmapScale * Math.PI;
       m.vertexColors = false;                       // COLOR_0 is light, not albedo
       // walnut panels and the parquet: their textures are paler than the renders show
       // (ACES pushes these oranges: the renders show a neutral light oak and a mid-brown walnut)
-      if (/_302$/.test(m.name)) { m.color.setRGB(0.30, 0.25, 0.21); m.userData.sat = 0.8; }
-      if (/Toned Oak/.test(m.name)) { m.color.setRGB(0.92, 0.85, 0.78); m.userData.sat = 0.7; }
+      if (BED && /_302$/.test(m.name)) { m.color.setRGB(0.30, 0.25, 0.21); m.userData.sat = 0.8; }
+      if (BED && /Toned Oak/.test(m.name)) { m.color.setRGB(0.92, 0.85, 0.78); m.userData.sat = 0.7; }
       // marble pillars: grey-blue with white veins in the renders, the texture reads mint green
-      if (/-2147483273_1001/.test(m.name)) { m.color.setRGB(0.42, 0.47, 0.53); m.userData.sat = 0.15; }
-      const fab = FABRICS.find(f => f[0].test(m.name));
+      if (BED && /-2147483273_1001/.test(m.name)) { m.color.setRGB(0.42, 0.47, 0.53); m.userData.sat = 0.15; }
+      for (const [re, col, sat] of cfg.tints || [])  // per-room albedo fixes from scene.json: [regex, [r, g, b], saturation]
+        if (new RegExp(re).test(m.name)) { m.color.setRGB(...col); if (sat !== undefined) m.userData.sat = sat; }
+      const fab = BED && FABRICS.find(f => f[0].test(m.name));
       if (fab) {
         m.color.set(fab[1]);          // mean colour = the tint, the map only adds its (softened) texture
         if (m.map && m.map.image) m.userData.fab = { avg: imgAvg(m.map.image, true), k: fab[2], w: fab[3], rep: fab[4] };
@@ -299,8 +318,9 @@ gltf.scene.traverse(o => {
   o.matrixAutoUpdate = false; o.updateMatrix();
   if (lm !== undefined && lm >= 0) { o.geometry.computeBoundsTree(); colliders.push(o); }
 });
-scene.add(gltf.scene);
-scene.updateMatrixWorld(true);
+  const group = new THREE.Group(); group.add(gltf.scene);
+  group.updateMatrixWorld(true);
+  const EP = cfg.envPos || [3.333, 1.3, -4.15];
 
 // the wall mirror: a real planar reflection on desktop; in the headset the box-projected env map (a mirror
 // camera per eye is too heavy for the Quest and Reflector does not handle the stereo camera)
@@ -319,23 +339,131 @@ for (const o of mirrors) {
   if (regal) r.position.copy(c).setX(bb.max.x - 0.0045);
   else r.position.copy(c).addScaledVector(n, size[ax] / 2 + 0.003);
   r.lookAt(r.position.clone().add(n));
-  scene.add(r); reflectors.push(r);
+  group.add(r); reflectors.push(r);
   o.visible = false;
 }
-const mirrorMode = xr => { for (const r of reflectors) r.visible = !xr; for (const o of mirrors) o.visible = xr; };
-window.__dbg = { THREE, scene, camera, rig, renderer, WB, LSAT };
+  const doors = ROOMS[name].doors.map(d => ({ ...d, bb: new THREE.Box3(new THREE.Vector3(...d.box[0]), new THREE.Vector3(...d.box[1])) }));
+  return { name, cfg, group, colliders, mirrors, reflectors, doors, envMap, sky, lightmaps };
+}
 
-// start position (glTF is Y-up: three x = blender x, three z = -blender y)
-rig.position.set(CFG.spawn[0], 0, -CFG.spawn[1]);
-rig.rotation.y = THREE.MathUtils.degToRad(CFG.spawnYaw || 0);
+function unloadRoom(r) {
+  scene.remove(r.group);
+  const tex = new Set();
+  r.group.traverse(o => {
+    if (o.geometry) { if (o.geometry.boundsTree) o.geometry.disposeBoundsTree(); o.geometry.dispose(); }
+    for (const m of [].concat(o.material || [])) {
+      for (const k in m) if (m[k] && m[k].isTexture) tex.add(m[k]);
+      m.dispose();
+    }
+  });
+  for (const rf of r.reflectors) rf.dispose();
+  for (const t of tex) t.dispose();
+  for (const t of r.lightmaps) { if (t.image && t.image.close) t.image.close(); t.dispose(); }
+  r.envMap.dispose(); if (r.sky) r.sky.dispose();
+}
+
+const mirrorMode = xr => { if (room) { for (const r of room.reflectors) r.visible = !xr; for (const o of room.mirrors) o.visible = xr; } };
+window.__dbg = { THREE, scene, camera, rig, renderer, WB, LSAT };
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+
+// arrive = [x, y, z, yaw deg] (three coords); the head ends up there looking along yaw, whatever way the player faces
+function placePlayer(arrive) {
+  const [x, y, z, yaw] = arrive;
+  const head = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+  rig.rotation.y = THREE.MathUtils.degToRad(yaw) - head.y;
+  const off = camera.position.clone(); off.y = 0; off.applyAxisAngle(Y_AXIS, rig.rotation.y);
+  const fy = floorAt(x, z, y + 1.0);
+  rig.position.set(x - off.x, fy ?? y, z - off.z);
+}
+
+function enterRoom(r, arrive) {
+  room = r; scene.add(r.group);
+  const c = r.cfg;
+  scene.background = r.sky || new THREE.Color(0x111111);
+  scene.backgroundRotation.set(0, THREE.MathUtils.degToRad(c.skyRotation || 0), 0);
+  scene.backgroundIntensity = c.skyIntensity ?? 1;
+  renderer.toneMappingExposure = c.exposure;
+  // white balance / light saturation per room (scene.json wb, lsat); the defaults were matched on the bedroom
+  WB.value.set(...(c.wb || [0.95, 1.0, 1.1])); LSAT.value = c.lsat ?? 0.5;
+  const EB = c.envBox || [[0.508, 0.0, -7.675], [6.158, 3.65, -0.625]];
+  BOX.min.value.set(...EB[0]); BOX.max.value.set(...EB[1]); BOX.pos.value.set(...(c.envPos || [3.333, 1.3, -4.15]));
+  mirrorMode(renderer.xr.isPresenting);
+  // glTF is Y-up: three x = blender x, three z = -blender y
+  placePlayer(arrive || [c.spawn[0], 0, -c.spawn[1], c.spawnYaw || 0]);
+  document.title = ROOMS[r.name].title + ' — прогулка';
+  if (!WATCH) document.querySelector('#ui h1').textContent = ROOMS[r.name].title;
+  window.__dbg.room = r;
+  for (const d of r.doors) prefetchRoom(d.to);
+}
+
+// the next rooms' files go into the HTTP cache in the background, so walking through a door is quick
+const prefetched = new Set();
+async function prefetchRoom(name) {
+  if (prefetched.has(name) || !ROOMS[name]) return; prefetched.add(name);
+  try {
+    const dir = ROOMS[name].dir, cfg = await (await fetch(dir + 'scene.json', { cache: 'no-store' })).json();
+    const v = cfg.version ? '?v=' + cfg.version : '';
+    for (const f of [cfg.model, cfg.env, cfg.sky, ...cfg.lightmaps].filter(Boolean)) await fetch(dir + f + v).then(r => r.blob());
+  } catch (e) { prefetched.delete(name); }
+}
+
+// black fade around the head + a progress bar in front of the eyes while the next room loads
+const fader = new THREE.Mesh(new THREE.SphereGeometry(0.3, 16, 8),
+  new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.BackSide, transparent: true, opacity: 0, depthTest: false, toneMapped: false }));
+fader.renderOrder = 998; fader.visible = false; camera.add(fader);
+const vrBarG = new THREE.Group(); vrBarG.position.set(0, 0, -0.25); vrBarG.visible = false; camera.add(vrBarG);
+const barBg = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.006), new THREE.MeshBasicMaterial({ color: 0x333333, depthTest: false, toneMapped: false }));
+const barFg = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.006).translate(0.08, 0, 0), new THREE.MeshBasicMaterial({ color: 0xd9b48f, depthTest: false, toneMapped: false }));
+barFg.position.x = -0.08; barBg.renderOrder = 999; barFg.renderOrder = 1000; vrBarG.add(barBg, barFg);
+function vrBar(f) { barFg.scale.x = Math.max(f, 0.001); }
+let fade = 0, fadeGoal = 0, fadeDone = null;
+function fadeTo(v) {
+  fadeGoal = v; fader.visible = true;
+  return new Promise(res => { if (fade === v) { fader.visible = v > 0; res(); } else fadeDone = res; });
+}
+function fadeStep(dt) {
+  if (fade === fadeGoal) return;
+  fade = fadeGoal > fade ? Math.min(fadeGoal, fade + dt * 3) : Math.max(fadeGoal, fade - dt * 3);
+  fader.material.opacity = fade;
+  if (fade === fadeGoal) { fader.visible = fade > 0; if (fadeDone) { fadeDone(); fadeDone = null; } }
+}
+
+let switching = false;
+async function switchRoom(to, viaDoor) {
+  if (switching || !ROOMS[to] || (room && room.name === to)) return;
+  switching = true; hover = null; showHover(null);
+  const from = room && room.name;
+  await fadeTo(1);
+  if (room) { unloadRoom(room); room = null; }
+  vrBarG.visible = true; badge.style.display = 'block'; badge.textContent = 'Загрузка: ' + ROOMS[to].title + '…';
+  try {
+    const r = await loadRoom(to);
+    const back = viaDoor && r.doors.find(d => d.to === from);
+    enterRoom(r, back && back.arrive);
+  } finally {
+    vrBarG.visible = false; if (!WATCH) badge.style.display = 'none';
+    await fadeTo(0);
+    switching = false;
+  }
+}
+manager.onProgress = (url, done, total) => { bar.style.width = (100 * done / total) + '%'; vrBar(done / total); };
+
 camera.position.set(0, EYE, 0);
 
 // ---------- movement & collision ----------
 const ray = new THREE.Raycaster(); ray.firstHitOnly = true;
+const DOWN = new THREE.Vector3(0, -1, 0);
+// height of the walkable surface under (x, z), looking down from fromY (null: nothing below)
+function floorAt(x, z, fromY) {
+  if (!room) return null;
+  ray.set(new THREE.Vector3(x, fromY, z), DOWN); ray.far = 12;
+  const h = ray.intersectObjects(room.colliders, false)[0];
+  return h ? h.point.y : null;
+}
 function blocked(from, dir, dist) {
-  for (const h of [0.45, 1.1]) {
-    ray.set(new THREE.Vector3(from.x, h, from.z), dir); ray.far = dist + RADIUS;
-    if (ray.intersectObjects(colliders, false).length) return true;
+  for (const h of [0.45, 1.1]) {           // above the feet: stair risers (< STEP) do not block
+    ray.set(new THREE.Vector3(from.x, rig.position.y + h, from.z), dir); ray.far = dist + RADIUS;
+    if (ray.intersectObjects(room.colliders, false).length) return true;
   }
   return false;
 }
@@ -344,18 +472,83 @@ function tryMove(delta) {                    // slide along walls: x and z separ
   for (const axis of ['x', 'z']) {
     const d = new THREE.Vector3(); d[axis] = delta[axis];
     const len = Math.abs(d[axis]); if (len < 1e-6) continue;
-    if (!blocked(p, d.clone().normalize(), len)) { rig.position[axis] += d[axis]; p[axis] += d[axis]; }
+    if (blocked(p, d.clone().normalize(), len)) continue;
+    const q = p.clone(); q[axis] += d[axis];
+    if (floorAt(q.x, q.z, rig.position.y + STEP) === null) continue;   // no floor there (outside, stair well)
+    rig.position[axis] += d[axis]; p[axis] += d[axis];
   }
 }
+// feet follow the floor: up the stairs, down the steps
+function followFloor(dt) {
+  const p = new THREE.Vector3(); camera.getWorldPosition(p);
+  const fy = floorAt(p.x, p.z, rig.position.y + STEP);
+  if (fy !== null) rig.position.y += (fy - rig.position.y) * Math.min(1, dt * 12);
+}
+
+// ---------- doors: point at one (controller ray in VR, view centre on desktop), X / A / trigger or E / click ----------
+let hover = null;
+const doorHL = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
+  new THREE.LineBasicMaterial({ color: 0xd9b48f, toneMapped: false }));
+doorHL.visible = false; scene.add(doorHL);
+const laser = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
+  new THREE.LineBasicMaterial({ color: 0xd9b48f, toneMapped: false }));
+laser.visible = false; laser.frustumCulled = false; scene.add(laser);
+function labelSprite(text) {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 128;
+  const g = c.getContext('2d'); g.fillStyle = 'rgba(20,20,20,0.75)'; g.beginPath(); g.roundRect(4, 4, 504, 120, 30); g.fill();
+  g.fillStyle = '#f0e0cc'; g.font = '500 52px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(text, 256, 66);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, depthTest: false, toneMapped: false }));
+  s.scale.set(0.6, 0.15, 1); s.renderOrder = 997; return s;
+}
+const hintSprites = {};
+let hintShown = null;
+function showHover(h, from) {
+  if (hintShown) { hintShown.visible = false; hintShown = null; }
+  doorHL.visible = laser.visible = !!h;
+  if (!h) { if (!renderer.xr.isPresenting && !WATCH && !switching) badge.style.display = 'none'; return; }
+  const size = h.door.bb.getSize(new THREE.Vector3()), c = h.door.bb.getCenter(new THREE.Vector3());
+  doorHL.position.copy(c); doorHL.scale.copy(size);
+  if (renderer.xr.isPresenting) {
+    const label = 'X — ' + ROOMS[h.door.to].title;
+    const s = hintSprites[label] || (hintSprites[label] = labelSprite(label));
+    if (!s.parent) scene.add(s);
+    s.position.copy(h.point).lerp(from, 0.25); s.visible = true; hintShown = s;
+    laser.geometry.attributes.position.setXYZ(0, ...from.toArray());
+    laser.geometry.attributes.position.setXYZ(1, ...h.point.toArray());
+    laser.geometry.attributes.position.needsUpdate = true;
+  } else {
+    laser.visible = false;
+    badge.style.display = 'block'; badge.textContent = `E или клик — перейти: ${ROOMS[h.door.to].title}`;
+  }
+}
+function pickDoor(origin, dir, maxD) {
+  if (!room) return null;
+  let best = null;
+  const r = new THREE.Ray(origin, dir);
+  for (const d of room.doors) {
+    const p = r.intersectBox(d.bb, new THREE.Vector3()); if (!p) continue;
+    const dist = p.distanceTo(origin); if (dist > maxD) continue;
+    ray.set(origin, dir); ray.far = dist;                 // a wall between you and the door?
+    const w = ray.intersectObjects(room.colliders, false)[0];
+    if (w && w.distance < dist - 0.05) continue;
+    if (!best || dist < best.dist) best = { door: d, dist, point: p };
+  }
+  return best;
+}
+function goThrough(h) { if (h && !switching) switchRoom(h.door.to, true); }
 
 // desktop
 const controls = new PointerLockControls(camera, document.body);
 const ui = document.getElementById('ui'), go = document.getElementById('go');
 go.onclick = () => controls.lock();
+addEventListener('mousedown', () => { if (controls.isLocked && hover) goThrough(hover); });
 controls.addEventListener('lock', () => ui.classList.add('hidden'));
 controls.addEventListener('unlock', () => { if (!renderer.xr.isPresenting) ui.classList.remove('hidden'); });
 const keys = {};
 addEventListener('keydown', e => { keys[e.code] = true;
+  if (e.code === 'KeyE' && controls.isLocked && hover) goThrough(hover);
   if (e.code === 'Equal' || e.code === 'NumpadAdd') renderer.toneMappingExposure *= 1.1;
   if (e.code === 'Minus' || e.code === 'NumpadSubtract') renderer.toneMappingExposure /= 1.1;
 });
@@ -386,7 +579,7 @@ function teleportArc(c) {
     const t = i * 0.05, p = o.clone().addScaledVector(v, t); p.y -= 4.9 * t * t;
     if (!hit && i) {
       const d = p.clone().sub(prev); ray.set(prev, d.clone().normalize()); ray.far = d.length();
-      const h = ray.intersectObjects(colliders, false)[0];
+      const h = ray.intersectObjects(room.colliders, false)[0];
       if (h) { hit = h; }
     }
     pts.setXYZ(i, ...(hit ? hit.point : p).toArray()); prev = p;
@@ -395,8 +588,24 @@ function teleportArc(c) {
   return hit && hit.face && hit.face.normal.clone().transformDirection(hit.object.matrixWorld).y > 0.8 ? hit.point : null;
 }
 
+const btnPrev = {};
 function xrInput(dt) {
   const session = renderer.xr.getSession(); if (!session) return;
+  // doors: whichever controller points at one; X / A or the trigger on either controller goes through
+  const srcs = [...session.inputSources];
+  let h = null, from = null, press = false;
+  srcs.forEach((src, i) => {
+    const gp = src.gamepad; if (!gp) return;
+    const down = !!((gp.buttons[4] && gp.buttons[4].pressed) || (gp.buttons[0] && gp.buttons[0].pressed));
+    if (down && !btnPrev[src.handedness]) press = true;
+    btnPrev[src.handedness] = down;
+    const c = ctrls[i]; if (!c || h) return;
+    const o = new THREE.Vector3(), q = new THREE.Quaternion(); c.getWorldPosition(o); c.getWorldQuaternion(q);
+    const hit = pickDoor(o, new THREE.Vector3(0, 0, -1).applyQuaternion(q), 8);
+    if (hit) { h = hit; from = o; }
+  });
+  hover = h; showHover(h, from);
+  if (h && press) { goThrough(h); return; }
   for (const src of session.inputSources) {
     const gp = src.gamepad; if (!gp) continue;
     // B (right) or Y (left) held for half a second: leave VR
@@ -420,7 +629,7 @@ function xrInput(dt) {
       } else if (aiming && Math.abs(y) < 0.3) {
         if (target) {
           const head = new THREE.Vector3(); camera.getWorldPosition(head);
-          rig.position.x += target.x - head.x; rig.position.z += target.z - head.z;
+          rig.position.x += target.x - head.x; rig.position.z += target.z - head.z; rig.position.y = target.y;
         }
         aiming = false; arc.visible = marker.visible = false; target = null;
       }
@@ -440,8 +649,10 @@ function xrInput(dt) {
 const clock = new THREE.Clock();
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
+  fadeStep(dt);
   if (WATCH) watchStep(dt);
-  else if (renderer.xr.isPresenting) xrInput(dt);
+  else if (!room || switching) { /* loading the next room */ }
+  else if (renderer.xr.isPresenting) { xrInput(dt); followFloor(dt); }
   else if (controls.isLocked) {
     const f = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
     const s = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
@@ -451,7 +662,10 @@ renderer.setAnimationLoop(() => {
       const speed = (keys.ShiftLeft || keys.ShiftRight ? 2.6 : 1.4) * dt;
       tryMove(dir.multiplyScalar(f).add(right.multiplyScalar(s)).normalize().multiplyScalar(speed));
     }
-  }
+    followFloor(dt);
+    const o = new THREE.Vector3(), d = new THREE.Vector3(); camera.getWorldPosition(o); camera.getWorldDirection(d);
+    hover = pickDoor(o, d, 4); showHover(hover, o);
+  } else if (hover) { hover = null; showHover(null); }
   renderer.render(scene, camera);
   if (!WATCH) castPose();               // after render: in VR the renderer has just put the head pose into camera.matrixWorld
 });
@@ -474,6 +688,7 @@ function castPose() {
   const t = performance.now(); if (t - lastSend < 33) return; lastSend = t;
   camera.matrixWorld.decompose(cP, cQ, cS);
   const msg = [cP.x, cP.y, cP.z, cQ.x, cQ.y, cQ.z, cQ.w].map(v => Math.round(v * 1e4) / 1e4);
+  msg.push(ROOM_IDS.indexOf(room ? room.name : ''));    // the room the headset is in: the PC follows it through doors
   for (const c of viewers) if (c.open) try { c.send(msg); } catch (e) { viewers.delete(c); }
 }
 function startCast(Peer, tries = 0) {
@@ -519,6 +734,8 @@ function startWatch(Peer) {
     c.on('data', d => {
       if (!Array.isArray(d) || d.length < 7) return;
       wP.set(d[0], d[1], d[2]); wQ.set(d[3], d[4], d[5], d[6]).normalize();
+      const want = ROOM_IDS[d[7]];
+      if (want && room && want !== room.name && !switching) switchRoom(want, false);
       if (!gotPose) { camera.position.copy(wP); camera.quaternion.copy(wQ); ui.classList.add('hidden'); badge.style.display = 'block'; }
       gotPose = true; lastPose = performance.now();
     });
@@ -533,6 +750,14 @@ function startWatch(Peer) {
   });
   addEventListener('keydown', e => { if (e.code === 'KeyF') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); });
 }
+
+// first room: ?room=hall opens the hall directly
+{
+  const start = ROOMS[Q.get('room')] ? Q.get('room') : 'bedroom';
+  switching = true;
+  try { enterRoom(await loadRoom(start)); } finally { switching = false; }
+}
+Object.assign(window.__dbg, { pickDoor, switchRoom, showHover, floorAt });
 
 if (WATCH) {
   document.querySelector('#ui h1').textContent = 'Вид из очков';
