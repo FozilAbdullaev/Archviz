@@ -274,6 +274,10 @@ gltf.scene.traverse(o => {
       if (BED && /-2147483273_1001/.test(m.name)) { m.color.setRGB(0.42, 0.47, 0.53); m.userData.sat = 0.15; }
       for (const [re, col, sat] of cfg.tints || [])  // per-room albedo fixes from scene.json: [regex, [r, g, b], saturation]
         if (new RegExp(re).test(m.name)) { m.color.setRGB(...col); if (sat !== undefined) m.userData.sat = sat; }
+      // per-room light added on top of the bake: [regex, [r, g, b]] - curtains lit through from the window
+      // (Corona translucency, which the diffuse bake has none of)
+      for (const [re, col] of cfg.glow || [])
+        if (new RegExp(re).test(m.name)) { m.emissive.setRGB(...col); if (m.map) m.emissiveMap = m.map; }
       const fab = BED && FABRICS.find(f => f[0].test(m.name));
       if (fab) {
         m.color.set(fab[1]);          // mean colour = the tint, the map only adds its (softened) texture
