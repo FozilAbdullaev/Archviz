@@ -76,10 +76,13 @@ const EYE = 1.6, RADIUS = 0.25, STEP = 0.4;   // STEP: highest ledge you walk up
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
-renderer.toneMapping = THREE.ACESFilmicToneMapping;   // AgX read flat and pastel next to the renders
+renderer.toneMapping = THREE.ACESFilmicToneMapping;   // bedroom: AgX read flat next to its renders (rooms pick theirs: scene.json tone)
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.xr.enabled = true;
-renderer.xr.setFoveation(0.5);
+// headset sharpness: at scale 1 the Quest 3 renders well under its panel resolution, softer than the PC
+// (?xrscale= for the eye buffer, ?fov= for fixed foveation 0..1)
+renderer.xr.setFramebufferScaleFactor(parseFloat(Q.get('xrscale') || '1.25'));
+renderer.xr.setFoveation(parseFloat(Q.get('fov') || '0.5'));
 document.body.appendChild(renderer.domElement);
 const MAX_ANISO = Math.min(16, renderer.capabilities.getMaxAnisotropy());
 
@@ -96,11 +99,23 @@ manager.setURLModifier(VER);
 
 const pmrem = new THREE.PMREMGenerator(renderer);
 const tl = new THREE.TextureLoader(manager);
-// 8192 lightmaps are ~1 GB of GPU memory with mips: full size on desktop, halved on the Quest / phones
-// (or where the GPU cannot hold them); ?lm=full or ?lm=half overrides
-const LM_Q = Q.get('lm');
+// 8192 lightmaps are ~1 GB of GPU memory with mips: full size on desktop and the Quest 3 (8 GB), halved on older
+// headsets / phones (or where the GPU cannot hold them); ?lm=full or ?lm=half overrides.
+// Headset safety net: two full-size room loads in a row that never ran 8 s (tab killed for memory) or a lost WebGL
+// context switch this headset to half for good (?lm=full still forces full).
+const LM_Q = Q.get('lm'), UA = navigator.userAgent;
+const LS = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) { return null; } };
+if (!LM_Q && +(LS('lmTry') || 0) >= 2) { LS('lmHalf', '1'); LS('lmTry', null); }
 const LM_HALF = LM_Q ? LM_Q === 'half'
-  : /OculusBrowser|Quest|Android|iPhone|iPad/i.test(navigator.userAgent) || renderer.capabilities.maxTextureSize < 8192;
+  : LS('lmHalf') === '1' || renderer.capabilities.maxTextureSize < 8192 ||
+    (/OculusBrowser|Quest|Android|iPhone|iPad/i.test(UA) && !/Quest 3/.test(UA));
+const HEADSET_FULL = !LM_HALF && !LM_Q && /OculusBrowser|Quest/i.test(UA);
+let lmOkTimer = 0;
+const lmTryStart = () => { if (HEADSET_FULL) { clearTimeout(lmOkTimer); LS('lmTry', String(+(LS('lmTry') || 0) + 1)); } };
+const lmTryOk = () => { if (HEADSET_FULL) lmOkTimer = setTimeout(() => LS('lmTry', null), 8000); };
+renderer.domElement.addEventListener('webglcontextlost', () => {
+  if (HEADSET_FULL) { LS('lmHalf', '1'); LS('lmTry', null); location.reload(); }
+});
 async function loadLightmap(f) {
   if (!LM_HALF) return tl.loadAsync(f);
   manager.itemStart(f);
@@ -179,6 +194,15 @@ function patch(m, kind) {     // kind: 'baked' | 'glass' | 'plain'
     if (m.userData.sat !== undefined)   // ACES pushes saturated albedos (oak, walnut, marble) further than the renders
       shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
   diffuseColor.rgb = mix( vec3( dot( diffuseColor.rgb, vec3( 0.2126, 0.7152, 0.0722 ) ) ), diffuseColor.rgb, ${f3(m.userData.sat)} );`);
+    if (m.userData.esat !== undefined)  // unlit pictures (the garden behind the hall window): saturation of the emission
+      shader.fragmentShader = shader.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+  totalEmissiveRadiance = mix( vec3( dot( totalEmissiveRadiance, vec3( 0.2126, 0.7152, 0.0722 ) ) ), totalEmissiveRadiance, ${f3(m.userData.esat)} );`);
+    const con = m.userData.con;
+    if (con && !fab)    // map contrast around its mean, in log space: texel = avg * (texel / avg)^k
+      shader.fragmentShader = shader.fragmentShader.replace('#include <map_fragment>', `#ifdef USE_MAP
+  vec3 conAvg = vec3( ${con.avg.map(f3).join(', ')} );
+  diffuseColor.rgb *= conAvg * pow( max( texture2D( map, vMapUv ).rgb / conAvg, vec3( 0.02 ) ), vec3( ${f3(con.k)} ) );
+#endif`);
     if (fab) {
       shader.uniforms.weaveMap = { value: weave };
       shader.fragmentShader = shader.fragmentShader
@@ -213,12 +237,26 @@ function patch(m, kind) {     // kind: 'baked' | 'glass' | 'plain'
                       'vec3 outgoingLight = totalDiffuse * diffuseColor.a + totalSpecular + totalEmissiveRadiance;');
     shader.vertexShader = vs; shader.fragmentShader = fs;
   };
-  m.customProgramCacheKey = () => 'p_' + kind + (m.userData.fab || m.userData.sat !== undefined ? '_' + m.name : '');
+  m.customProgramCacheKey = () => 'p_' + kind + (m.userData.fab || m.userData.con || m.userData.sat !== undefined || m.userData.esat !== undefined ? '_' + m.name : '');
+}
+// split a mesh into its loose parts (shared indices) and give each one a random board of the texture
+function plankUV(g, strips, ulen) {
+  const idx = g.index.array, uv = g.attributes.uv, n = uv.count, p = new Int32Array(n);
+  for (let i = 0; i < n; i++) p[i] = i;
+  const root = i => { while (p[i] !== i) { p[i] = p[p[i]]; i = p[i]; } return i; };
+  for (let t = 0; t < idx.length; t += 3) { const a = root(idx[t]); p[root(idx[t + 1])] = a; p[root(idx[t + 2])] = a; }
+  const rnd = x => { x = Math.sin(x * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
+  for (let i = 0; i < n; i++) {
+    const r = root(i), s = Math.floor(rnd(r) * strips), off = rnd(r + 0.5) * (1 - ulen), u = uv.getX(i);
+    uv.setXY(i, off + (rnd(r + 0.25) < 0.5 ? 1 - u : u) * ulen, (s + uv.getY(i)) / strips);
+  }
+  uv.needsUpdate = true;
 }
 // ---------- rooms: load / unload / enter ----------
 let room = null;          // { name, cfg, group, colliders, mirrors, reflectors, doors, envMap, sky, lightmaps }
 async function loadRoom(name) {
   const dir = ROOMS[name].dir;
+  lmTryStart();
   const cfg = await (await fetch(dir + 'scene.json', { cache: 'no-store' })).json();   // written by the export script
   curVer = cfg.version || '';
   bar.style.width = '0%'; vrBar(0);
@@ -257,8 +295,13 @@ gltf.scene.traverse(o => {
   for (const m of mats) {
     if (/^Wall_Mirror|^Mirror_Regal/.test(m.name) || (cfg.mirrors && new RegExp(cfg.mirrors).test(m.name))) mirrors.push(o);
     if (/^LED_Cove_LIGHT/.test(m.name)) o.visible = false;   // the strips sit hidden in pockets: only their light (baked) shows
+    // per-plank UVs (scene.json plankuv: [regex, strips, u length]): the Max floor generator maps the whole texture
+    // (a photo of `strips` boards) onto every 68 x 598 mm plank; Corona showed one board per plank, picked at random
+    for (const [re, strips, ulen] of cfg.plankuv || [])
+      if (new RegExp(re).test(m.name) && !o.geometry.userData.plank) { plankUV(o.geometry, strips, ulen); o.geometry.userData.plank = true; }
     if (m.userData.done) continue;                           // tints multiply: once per material
     m.userData.done = true;
+    if (m.alphaTest > 0) m.alphaToCoverage = true;           // cut-out cards (hall blossom petals): soft edges with MSAA
     m.envMap = envMap;
     m.envMapIntensity = cfg.reflections;
     const glass = /glass/i.test(m.name) && m.transparent;
@@ -274,6 +317,10 @@ gltf.scene.traverse(o => {
       if (BED && /-2147483273_1001/.test(m.name)) { m.color.setRGB(0.42, 0.47, 0.53); m.userData.sat = 0.15; }
       for (const [re, col, sat] of cfg.tints || [])  // per-room albedo fixes from scene.json: [regex, [r, g, b], saturation]
         if (new RegExp(re).test(m.name)) { m.color.setRGB(...col); if (sat !== undefined) m.userData.sat = sat; }
+      // per-room texture contrast (scene.json con: [regex, k]): the rug pile and the board grain read far stronger in
+      // the Corona renders (displacement, bump) than their flat colour maps do under a diffuse bake
+      for (const [re, k] of cfg.con || [])
+        if (m.map && m.map.image && new RegExp(re).test(m.name)) m.userData.con = { avg: imgAvg(m.map.image, true), k };
       // per-room light added on top of the bake: [regex, [r, g, b]] - curtains lit through from the window
       // (Corona translucency, which the diffuse bake has none of)
       for (const [re, col] of cfg.glow || [])
@@ -313,6 +360,8 @@ gltf.scene.traverse(o => {
       // the ficus (no lightmap: too many islands) is lit by the env map only, at full strength it read pale yellow
       if (/ficus_banjamina$/.test(m.name)) { m.color.setRGB(0.45, 0.62, 0.35); m.envMapIntensity = 0.55; }
       if (/ficus_banjamina trunk|Graund/.test(m.name)) m.envMapIntensity = 0.55;
+      for (const [re, col, sat] of cfg.emis || [])   // per-room unlit pictures from scene.json: [regex, [r, g, b], saturation]
+        if (new RegExp(re).test(m.name)) { m.emissive.setRGB(...col); if (sat !== undefined) m.userData.esat = sat; }
       patch(m, 'plain');
     }
     // full anisotropic filtering: the floor, rug and wall panels are seen at grazing angles and blurred at 4x
@@ -326,8 +375,9 @@ gltf.scene.traverse(o => {
   group.updateMatrixWorld(true);
   const EP = cfg.envPos || [3.333, 1.3, -4.15];
 
-// the wall mirror: a real planar reflection on desktop; in the headset the box-projected env map (a mirror
-// camera per eye is too heavy for the Quest and Reflector does not handle the stereo camera)
+// mirrors: a real planar reflection, on desktop and in the headset. three's Reflector renders per eye in XR (it
+// turns xr off for its own render and restores the eye viewport); its target is sized to the eye buffer each frame
+// (sizeReflectors). The box-projected env map mirror stays as the fallback (?xrmirror=0, or the frame-rate guard).
 const reflectors = [];
 for (const o of mirrors) {
   const bb = new THREE.Box3().setFromObject(o), size = bb.getSize(new THREE.Vector3()), c = bb.getCenter(new THREE.Vector3());
@@ -343,6 +393,8 @@ for (const o of mirrors) {
   if (regal) r.position.copy(c).setX(bb.max.x - 0.0045);
   else r.position.copy(c).addScaledVector(n, size[ax] / 2 + 0.003);
   r.lookAt(r.position.clone().add(n));
+  const obr = r.onBeforeRender;
+  r.onBeforeRender = function (...a) { mirrorDrawn = true; return obr.apply(this, a); };
   group.add(r); reflectors.push(r);
   o.visible = false;
 }
@@ -366,7 +418,38 @@ function unloadRoom(r) {
   r.envMap.dispose(); if (r.sky) r.sky.dispose();
 }
 
-const mirrorMode = xr => { if (room) { for (const r of room.reflectors) r.visible = !xr; for (const o of room.mirrors) o.visible = xr; } };
+// real mirrors in the headset unless ?xrmirror=0 or the guard below gave up on them
+const XR_MIRROR = Q.get('xrmirror') !== '0';
+let xrMirrorOK = XR_MIRROR, mirrorRes = parseFloat(Q.get('xrmirrorres') || '0.8'), mirrorDrawn = false, mirrorSlow = 0, reflSize = '';
+const mirrorMode = xr => {
+  if (!room) return;
+  const real = !xr || xrMirrorOK;
+  for (const r of room.reflectors) r.visible = real;
+  for (const o of room.mirrors) o.visible = !real;
+};
+// reflection target = the eye's pixel size (x mirrorRes in the headset), so the mirror is as sharp as the room
+function sizeReflectors() {
+  if (!room || !room.reflectors.length) return;
+  let w = innerWidth * devicePixelRatio, h = innerHeight * devicePixelRatio;
+  if (renderer.xr.isPresenting) {
+    const eye = renderer.xr.getCamera().cameras[0];
+    if (!eye || !eye.viewport || !eye.viewport.z) return;
+    w = eye.viewport.z * mirrorRes; h = eye.viewport.w * mirrorRes;
+  }
+  w = Math.round(Math.min(2048, w)); h = Math.round(Math.min(2048, h));
+  const k = room.name + w + 'x' + h; if (k === reflSize) return; reflSize = k;
+  for (const r of room.reflectors) r.getRenderTarget().setSize(w, h);
+}
+// every mirror in view renders the room again for each eye: if the headset drops under ~50 fps for 2 s while one
+// is drawn, lower the reflection resolution, then go back to the env-map mirror for the rest of the visit
+function mirrorGuard(dt, drawn) {
+  if (!renderer.xr.isPresenting || !xrMirrorOK || !drawn) return;
+  mirrorSlow = dt > 0.02 ? mirrorSlow + dt : Math.max(0, mirrorSlow - dt * 0.5);
+  if (mirrorSlow < 2) return;
+  mirrorSlow = 0;
+  if (mirrorRes > 0.45) { mirrorRes *= 0.6; console.warn('mirror: headset too slow, reflection at', mirrorRes.toFixed(2)); }
+  else { xrMirrorOK = false; mirrorMode(true); console.warn('mirror: headset too slow, env-map mirror'); }
+}
 window.__dbg = { THREE, scene, camera, rig, renderer, WB, LSAT };
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 
@@ -387,6 +470,8 @@ function enterRoom(r, arrive) {
   scene.backgroundRotation.set(0, THREE.MathUtils.degToRad(c.skyRotation || 0), 0);
   scene.backgroundIntensity = c.skyIntensity ?? 1;
   renderer.toneMappingExposure = c.exposure;
+  // per-room tone curve (scene.json "tone"): the hall was fitted to its Corona renders under AgX
+  renderer.toneMapping = { agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping }[c.tone] || THREE.ACESFilmicToneMapping;
   // white balance / light saturation per room (scene.json wb, lsat); the defaults were matched on the bedroom
   WB.value.set(...(c.wb || [0.95, 1.0, 1.1])); LSAT.value = c.lsat ?? 0.5;
   const EB = c.envBox || [[0.508, 0.0, -7.675], [6.158, 3.65, -0.625]];
@@ -397,6 +482,7 @@ function enterRoom(r, arrive) {
   document.title = ROOMS[r.name].title + ' — прогулка';
   if (!WATCH) document.querySelector('#ui h1').textContent = ROOMS[r.name].title;
   window.__dbg.room = r;
+  reflSize = ''; lmTryOk();
   for (const d of r.doors) prefetchRoom(d.to);
 }
 
@@ -670,6 +756,9 @@ renderer.setAnimationLoop(() => {
     const o = new THREE.Vector3(), d = new THREE.Vector3(); camera.getWorldPosition(o); camera.getWorldDirection(d);
     hover = pickDoor(o, d, 4); showHover(hover, o);
   } else if (hover) { hover = null; showHover(null); }
+  const drawn = mirrorDrawn; mirrorDrawn = false;    // dt above spans the previous frame, the one that drew them
+  if (!switching) mirrorGuard(dt, drawn);
+  sizeReflectors();
   renderer.render(scene, camera);
   if (!WATCH) castPose();               // after render: in VR the renderer has just put the head pose into camera.matrixWorld
 });
