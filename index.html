@@ -72,6 +72,7 @@ const ROOM_IDS = Object.keys(ROOMS);
 let curVer = '';
 const VER = u => /^(https?:|blob:|data:)/.test(u) || !curVer ? u : u + (u.includes('?') ? '&' : '?') + 'v=' + curVer;
 const EYE = 1.6, RADIUS = 0.25, STEP = 0.4;   // STEP: highest ledge you walk up (stair risers)
+const DROP = 1.0;                             // deepest drop you walk off (stair wells, galleries: no falling)
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -399,7 +400,16 @@ for (const o of mirrors) {
   o.visible = false;
 }
   const doors = ROOMS[name].doors.map(d => ({ ...d, bb: new THREE.Box3(new THREE.Vector3(...d.box[0]), new THREE.Vector3(...d.box[1])) }));
-  return { name, cfg, group, colliders, mirrors, reflectors, doors, envMap, sky, lightmaps };
+  // invisible walls: scene.json "blockers" = [[min xyz], [max xyz]] boxes (three coords) that keep visitors out of
+  // unfinished parts of the house. They stop walking and the teleport arc but are never a floor (floorAt uses solid).
+  const solid = colliders.slice();
+  for (const [a, b] of cfg.blockers || []) {
+    const mn = new THREE.Vector3(...a), mx = new THREE.Vector3(...b);
+    const m = new THREE.Mesh(new THREE.BoxGeometry(...mx.clone().sub(mn).toArray()), new THREE.MeshBasicMaterial());
+    m.position.copy(mn).add(mx).multiplyScalar(0.5); m.visible = false; m.userData.blocker = true;
+    group.add(m); m.updateMatrixWorld(true); colliders.push(m);
+  }
+  return { name, cfg, group, colliders, solid, mirrors, reflectors, doors, envMap, sky, lightmaps };
 }
 
 function unloadRoom(r) {
@@ -547,9 +557,11 @@ const DOWN = new THREE.Vector3(0, -1, 0);
 function floorAt(x, z, fromY) {
   if (!room) return null;
   ray.set(new THREE.Vector3(x, fromY, z), DOWN); ray.far = 12;
-  const h = ray.intersectObjects(room.colliders, false)[0];
+  const h = ray.intersectObjects(room.solid, false)[0];
   return h ? h.point.y : null;
 }
+// scene.json "floorMin": floors below it (a basement left out of the walkthrough) are not walkable or teleportable
+const lowFloor = y => room && room.cfg.floorMin !== undefined && y < room.cfg.floorMin;
 function blocked(from, dir, dist) {
   for (const h of [0.45, 1.1]) {           // above the feet: stair risers (< STEP) do not block
     ray.set(new THREE.Vector3(from.x, rig.position.y + h, from.z), dir); ray.far = dist + RADIUS;
@@ -564,7 +576,8 @@ function tryMove(delta) {                    // slide along walls: x and z separ
     const len = Math.abs(d[axis]); if (len < 1e-6) continue;
     if (blocked(p, d.clone().normalize(), len)) continue;
     const q = p.clone(); q[axis] += d[axis];
-    if (floorAt(q.x, q.z, rig.position.y + STEP) === null) continue;   // no floor there (outside, stair well)
+    const fy = floorAt(q.x, q.z, rig.position.y + STEP);
+    if (fy === null || fy < rig.position.y - DROP || lowFloor(fy)) continue;   // no floor there (outside, stair well)
     rig.position[axis] += d[axis]; p[axis] += d[axis];
   }
 }
@@ -675,7 +688,8 @@ function teleportArc(c) {
     pts.setXYZ(i, ...(hit ? hit.point : p).toArray()); prev = p;
   }
   pts.needsUpdate = true;
-  return hit && hit.face && hit.face.normal.clone().transformDirection(hit.object.matrixWorld).y > 0.8 ? hit.point : null;
+  if (!hit || !hit.face || hit.object.userData.blocker || lowFloor(hit.point.y)) return null;
+  return hit.face.normal.clone().transformDirection(hit.object.matrixWorld).y > 0.8 ? hit.point : null;
 }
 
 const btnPrev = {};
@@ -850,7 +864,7 @@ function startWatch(Peer) {
   switching = true;
   try { enterRoom(await loadRoom(start)); } finally { switching = false; }
 }
-Object.assign(window.__dbg, { pickDoor, switchRoom, showHover, floorAt });
+Object.assign(window.__dbg, { pickDoor, switchRoom, showHover, floorAt, tryMove, followFloor, teleportArc });
 
 if (WATCH) {
   document.querySelector('#ui h1').textContent = 'Вид из очков';
