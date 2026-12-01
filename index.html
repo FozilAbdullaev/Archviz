@@ -73,11 +73,17 @@ const ROOMS = {
   // attic (04_mansarda, kids' playroom): the same glass door from the attic side, floor at y 0
   mansarda: { dir: 'mansarda/', title: 'Мансарда', doors: [
     { box: [[-1.75, 0.0, 1.45], [1.75, 2.40, 1.72]], to: 'hall', arrive: [0, 0, 0.9, 0] } ] },
-  // 1st-floor hall (05_holl: entrance, living room, winter garden, stairwell; the basement below is left out):
+  // 1st-floor hall (05_holl: entrance, living room, winter garden, stairwell):
   // U stair, flight 1 up along the east wall to the landing (y 2.1-2.5), flight 2 (x 1.4-2.5) up to the 2nd floor;
-  // a blocker (scene.json) stops the walk at the foot of flight 1, so the door is flight 1 itself
+  // a blocker (scene.json) stops the walk at the foot of flight 1, so the door is flight 1 itself.
+  // The flight down to the basement starts beside it (x 1.4-3.25, same blocker): that well is the door to the pool
   holl: { dir: 'holl/', title: 'Холл, 1 этаж', doors: [
-    { box: [[3.3, 0.0, -6.8], [4.45, 2.4, -2.85]], to: 'hall', arrive: [3.9, 0, -2.4, 180] } ] },
+    { box: [[3.3, 0.0, -6.8], [4.45, 2.4, -2.85]], to: 'hall', arrive: [3.9, 0, -2.4, 180] },
+    { box: [[1.4, -2.0, -5.0], [3.25, 2.2, -2.9]], to: 'pool', arrive: [2.3, 0, -2.4, 180] } ] },
+  // basement (03_-1 baseyn + zall: pool, lounge, gym; own coordinates, no stair modelled): the glass door in the
+  // left wall of the pool walkway (Max "10     012", x 13.4-13.61, y 23.56-24.46, render 01) leads up to the hall
+  pool: { dir: 'pool/', title: 'Подвал: бассейн и спортзал', doors: [
+    { box: [[13.3, 0.0, -24.5], [13.72, 2.45, -23.5]], to: 'holl', arrive: [14.4, 0, -24.0, -90] } ] },
 };
 const ROOM_IDS = Object.keys(ROOMS);
 // every scene file gets ?v=<export time>: the Quest browser otherwise keeps serving the old GLB / lightmaps
@@ -352,7 +358,8 @@ gltf.scene.traverse(o => {
     m.envMap = envMap;
     m.envMapIntensity = cfg.reflections;
     const glass = /glass/i.test(m.name) && m.transparent;
-    if (lm !== undefined && lm >= 0 && o.geometry.attributes.uv1) {
+    // frost wins over a lightmap: the basement's glass doors baked (alpha 0.15) and showed the black void behind them
+    if (!frost && lm !== undefined && lm >= 0 && o.geometry.attributes.uv1) {
       m.lightMap = lightmaps[lm];
       m.lightMapIntensity = cfg.lightmapScale * Math.PI;
       m.vertexColors = false;                       // COLOR_0 is light, not albedo
@@ -417,6 +424,10 @@ gltf.scene.traverse(o => {
       if (/ficus_banjamina trunk|Graund/.test(m.name)) m.envMapIntensity = 0.55;
       for (const [re, col, sat] of cfg.emis || [])   // per-room unlit pictures from scene.json: [regex, [r, g, b], saturation]
         if (new RegExp(re).test(m.name)) { m.emissive.setRGB(...col); if (sat !== undefined) m.userData.esat = sat; }
+      // scene.json water: [regex, [r, g, b], opacity]: the basement pool's surface (Max: alpha 0.2) left it looking
+      // drained; the renders show deep blue water that mirrors the ceiling lights
+      for (const [re, col, op] of cfg.water || [])
+        if (new RegExp(re).test(m.name)) { m.color.setRGB(...col); m.opacity = op; m.roughness = 0.02; m.metalness = 0; m.envMapIntensity = 1.5; }
       patch(m, 'plain');
     }
     // full anisotropic filtering: the floor, rug and wall panels are seen at grazing angles and blurred at 4x
