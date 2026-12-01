@@ -14,7 +14,7 @@
   "lm7.webp"
  ],
  "lightmapScale": 2.368795394897461,
- "exposure": 2.6,
+ "exposure": 3.7,
  "reflections": 1.0,
  "envBox": [
   [
@@ -38,13 +38,13 @@
   -0.7000003814697262
  ],
  "spawnYaw": 0.0,
- "version": "20261201022704",
+ "version": "20261201103543",
  "wb": [
-  1.1,
+  1.07,
   1.0,
-  0.86
+  0.9
  ],
- "tone": "agx",
+ "tone": "aces",
  "tints": [
   [
    "^Material #2147483587_Toned Oak",
@@ -78,6 +78,14 @@
     0.085,
     0.045
    ]
+  ],
+  [
+   "^bench_cushion_leather",
+   [
+    0.85,
+    0.55,
+    0.39
+   ]
   ]
  ],
  "con": [
@@ -92,6 +100,14 @@
   [
    "^kover_508$",
    3.0
+  ],
+  [
+   "armchair_mask 003$",
+   0.1
+  ],
+  [
+   "^bench_cushion_leather",
+   0.1
   ]
  ],
  "plankuv": [
@@ -112,7 +128,9 @@
    ]
   ]
  ],
- "hide": "^Material #2199(\\.|$)",
+ "hide": "^Material #2199(\\.|$)|^fabric1_Fabric1_d$",
+ "mirrors": "^Mat3d66-11885887-24-34909$",
+ "mirrorColor": 14737632,
  "floorMin": -0.15,
  "blockers": [
   [

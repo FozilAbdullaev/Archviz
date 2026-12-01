@@ -322,7 +322,11 @@ gltf.scene.traverse(o => {
     o.material = Array.isArray(o.material) ? mats : mats[0];
   }
   for (const m of mats) {
-    if (/^Wall_Mirror|^Mirror_Regal/.test(m.name) || (cfg.mirrors && new RegExp(cfg.mirrors).test(m.name))) mirrors.push(o);
+    if (/^Wall_Mirror|^Mirror_Regal/.test(m.name) || (cfg.mirrors && new RegExp(cfg.mirrors).test(m.name))) {
+      // only the full-detail copy becomes a mirror; its decimated LOD copies stay hidden (see the LOD sets below)
+      if (!(o.userData.lod ?? (o.parent && o.parent.userData.lod) ?? 0)) { mirrors.push(o); o.userData.mirror = true; }
+      else o.visible = false;
+    }
     if (/^LED_Cove_LIGHT/.test(m.name)) o.visible = false;   // the strips sit hidden in pockets: only their light (baked) shows
     // per-plank UVs (scene.json plankuv: [regex, strips, u length]): the Max floor generator maps the whole texture
     // (a photo of `strips` boards) onto every 68 x 598 mm plank; Corona showed one board per plank, picked at random
@@ -419,6 +423,7 @@ gltf.scene.traverse(o => {
   gltf.scene.traverse(o => { const u = o.userData; if (u.lodKey !== undefined && u.lod !== undefined) (lodSets[u.lodKey] ||= [])[u.lod] = o; });
   for (const lv of Object.values(lodSets)) {
     if (!lv[0] || !lv[0].userData.lodDist) continue;
+    if (lv[0].userData.mirror) { lv.forEach((o, i) => { if (o && i) o.visible = false; }); continue; }  // LOD would re-show them
     const lod = new THREE.LOD(), p = lv[0].position.clone();
     lv[0].parent.add(lod); lod.position.copy(p);
     lv.forEach((o, i) => { if (!o) return; o.position.sub(p); o.updateMatrix(); lod.addLevel(o, i ? lv[0].userData.lodDist[i - 1] : 0); });
@@ -441,10 +446,21 @@ for (const o of mirrors) {
   const w = ax === 'x' ? size.z : size.x, h = ax === 'y' ? size.z : size.y;
   const r = new Reflector(new THREE.PlaneGeometry(w, h), {
     textureWidth: Math.min(2048, innerWidth * devicePixelRatio), textureHeight: Math.min(2048, innerHeight * devicePixelRatio),
-    color: 0x7d807d });
+    color: cfg.mirrorColor ?? 0x7d807d });     // scene.json mirrorColor: the attic's clear mirrors are near room brightness (render 07)
   if (regal) r.position.copy(c).setX(bb.max.x - 0.0045);
   else r.position.copy(c).addScaledVector(n, size[ax] / 2 + 0.003);
   r.lookAt(r.position.clone().add(n));
+  // shaped mirrors (the attic's bear mirrors): the reflection takes the outline of the glass itself, flattened onto
+  // the reflector plane, instead of its bounding rectangle (which would cover the frame and the wall around it)
+  if (!regal && o.userData.mirror && !/^Wall_Mirror/.test((Array.isArray(o.material) ? o.material[0] : o.material).name)) {
+    r.updateMatrixWorld(true);
+    const g = new THREE.BufferGeometry(), src = o.geometry;
+    g.setAttribute('position', src.attributes.position.clone()); if (src.index) g.setIndex(src.index.clone());
+    g.applyMatrix4(o.matrixWorld); g.applyMatrix4(r.matrixWorld.clone().invert());
+    const p = g.attributes.position; for (let i = 0; i < p.count; i++) p.setZ(i, 0);
+    r.geometry.dispose(); r.geometry = g;
+    r.material.side = THREE.DoubleSide;     // the glass faces either way round; both flattened sides cover the same shape
+  }
   const obr = r.onBeforeRender;
   r.onBeforeRender = function (...a) { mirrorDrawn = true; return obr.apply(this, a); };
   group.add(r); reflectors.push(r);
