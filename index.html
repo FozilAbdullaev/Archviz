@@ -149,6 +149,38 @@ async function loadLightmap(f) {
 const draco = new DRACOLoader().setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/libs/draco/gltf/');
 draco.preload();     // the decoder arrives while the GLB downloads (it used to be fetched only after it)
 const gltfLoader = new GLTFLoader(manager).setDRACOLoader(draco);
+// headsets / phones: material textures above 1024 decode at half size (the 4096 floors -> 2048, 2048 -> 1024).
+// The attic's 72 textures at full size are ~1.6 GB of GPU memory plus their decoded copies: more than a Quest
+// browser tab gets (2026-12-02: the attic took 10 minutes in the Quest). ?tex=full / ?tex=half overrides.
+const TEX_Q = Q.get('tex');
+const TEX_HALF = TEX_Q ? TEX_Q === 'half' : /OculusBrowser|Quest|Android|iPhone|iPad/i.test(UA);
+function webpWidth(d) {          // DataView of the first 30 bytes; 0 when it is not a WebP
+  if (d.byteLength < 30 || d.getUint32(0) !== 0x52494646 || d.getUint32(8) !== 0x57454250) return 0;
+  const c = d.getUint32(12);
+  if (c === 0x56503820) return d.getUint16(26, true) & 0x3fff;                         // 'VP8 '
+  if (c === 0x5650384c) return (d.getUint32(21, true) & 0x3fff) + 1;                   // 'VP8L'
+  if (c === 0x56503858) return 1 + d.getUint8(24) + 256 * d.getUint8(25) + 65536 * d.getUint8(26);   // 'VP8X'
+  return 0;
+}
+class HalfBitmapLoader extends THREE.ImageBitmapLoader {
+  load(url, onLoad, onProgress, onError) {
+    url = this.manager.resolveURL(url); this.manager.itemStart(url);
+    fetch(url).then(r => r.blob()).then(async blob => {
+      const w = webpWidth(new DataView(await blob.slice(0, 30).arrayBuffer()));
+      const opt = { ...this.options };
+      if (w > 1024) { opt.resizeWidth = Math.round(w / 2); opt.resizeQuality = 'high'; }   // height keeps the aspect
+      return createImageBitmap(blob, opt);
+    }).then(b => { if (onLoad) onLoad(b); this.manager.itemEnd(url); },
+            e => { if (onError) onError(e); this.manager.itemError(url); this.manager.itemEnd(url); });
+  }
+}
+if (TEX_HALF) gltfLoader.register(parser => {
+  if (parser.textureLoader.isImageBitmapLoader) {
+    const l = new HalfBitmapLoader(parser.options.manager);
+    l.setOptions(parser.textureLoader.options); parser.textureLoader = l;
+  }
+  return { name: 'half_textures' };
+});
 // lightmap texels carry an extra gamma 2.2 (more precision in the dark), the env map gives reflections only;
 // faces too thin to own a lightmap texel carry their light in COLOR_0 (same encoding, rgb = 0 elsewhere)
 // bicubic B-spline lightmap lookup (4 bilinear taps): bilinear shows the texel grid as stair-stepped shadow edges
