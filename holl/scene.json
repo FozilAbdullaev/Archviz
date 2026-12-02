@@ -14,7 +14,7 @@
   "lm7.webp"
  ],
  "lightmapScale": 27.14972686767578,
- "exposure": 0.65,
+ "exposure": 0.5,
  "reflections": 1.0,
  "envBox": [
   [
@@ -38,7 +38,7 @@
   -6.0
  ],
  "spawnYaw": 0.0,
- "version": "20261202154312",
+ "version": "20261202154503",
  "wb": [
   1.1,
   1.0,
