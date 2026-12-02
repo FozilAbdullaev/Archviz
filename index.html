@@ -297,28 +297,31 @@ function reedUV(o, perM) {
 // ---------- rooms: load / unload / enter ----------
 let room = null;          // { name, cfg, group, colliders, mirrors, reflectors, doors, envMap, sky, lightmaps }
 async function loadRoom(name) {
-  const dir = ROOMS[name].dir;
+  const dir = ROOMS[name].dir, T0 = performance.now();
   lmTryStart();
   const cfg = await (await fetch(dir + 'scene.json', { cache: 'no-store' })).json();   // written by the export script
   curVer = cfg.version || '';
-  bar.style.width = '0%'; vrBar(0);
+  bar.style.width = '0%'; vrBar(0); glbFrac = -1;
+  // every file starts downloading at once (they used to go one after the other): the GLB is most of the bytes,
+  // env / sky / lightmaps arrive and decode while it streams
   // reflections: Cycles panorama from the middle of the room, used for specular only (light comes from lightmaps)
-  const envTex = await new RGBELoader(manager).loadAsync(dir + cfg.env);
-  envTex.mapping = THREE.EquirectangularReflectionMapping;
-  const envMap = pmrem.fromEquirectangular(envTex).texture;
-  envTex.dispose();
-  let sky = null;
-  if (cfg.sky) {                       // sky behind the windows (same HDRI and rotation as the bake)
-    sky = await new RGBELoader(manager).loadAsync(dir + cfg.sky);
-    sky.mapping = THREE.EquirectangularReflectionMapping;
-  }
-  const lightmaps = await Promise.all(cfg.lightmaps.map(async f => {
+  const envP = new RGBELoader(manager).loadAsync(dir + cfg.env);
+  // sky behind the windows (same HDRI and rotation as the bake)
+  const skyP = cfg.sky ? new RGBELoader(manager).loadAsync(dir + cfg.sky) : Promise.resolve(null);
+  const lmP = Promise.all(cfg.lightmaps.map(async f => {
     const t = await loadLightmap(dir + f);
     t.flipY = false; t.channel = 1; t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = 4;
     return t;
   }));
-  const gltf = await gltfLoader.loadAsync(dir + cfg.model);
+  const glbP = gltfLoader.loadAsync(dir + cfg.model, e => { if (e.lengthComputable && e.total) { glbFrac = Math.min(1, e.loaded / e.total); showProgress(); } });
+  const [envTex, sky, lightmaps] = await Promise.all([envP, skyP, lmP]);
+  envTex.mapping = THREE.EquirectangularReflectionMapping;
+  const envMap = pmrem.fromEquirectangular(envTex).texture;
+  envTex.dispose();
+  if (sky) sky.mapping = THREE.EquirectangularReflectionMapping;
+  const gltf = await glbP;
+  const T1 = performance.now();
   const BED = name === 'bedroom';      // the material fixes below were matched on the bedroom renders only
   const colliders = [], mirrors = [];
   const lmMats = new Map();     // glTF shares one material between the atlases: one copy per lightmap, or the last one wins
@@ -499,6 +502,9 @@ for (const o of mirrors) {
     m.position.copy(mn).add(mx).multiplyScalar(0.5); m.visible = !!mat; m.userData.blocker = true;
     group.add(m); m.updateMatrixWorld(true); colliders.push(m);
   }
+  const T2 = performance.now();
+  console.info(`room ${name}: files ${((T1 - T0) / 1000).toFixed(1)} s, set-up ${((T2 - T1) / 1000).toFixed(1)} s`);
+  window.__dbg.loadTimes = { name, files: T1 - T0, setup: T2 - T1 };
   return { name, cfg, group, colliders, solid, mirrors, reflectors, doors, envMap, sky, lightmaps };
 }
 
@@ -563,8 +569,8 @@ function placePlayer(arrive) {
   rig.position.set(x - off.x, fy ?? y, z - off.z);
 }
 
-function enterRoom(r, arrive) {
-  room = r; scene.add(r.group);
+async function enterRoom(r, arrive) {
+  room = r;
   const c = r.cfg;
   scene.background = r.sky || new THREE.Color(0x111111);
   scene.backgroundRotation.set(0, THREE.MathUtils.degToRad(c.skyRotation || 0), 0);
@@ -577,6 +583,13 @@ function enterRoom(r, arrive) {
   const EB = c.envBox || [[0.508, 0.0, -7.675], [6.158, 3.65, -0.625]];
   BOX.min.value.set(...EB[0]); BOX.max.value.set(...EB[1]); BOX.pos.value.set(...(c.envPos || [3.333, 1.3, -4.15]));
   mirrorMode(renderer.xr.isPresenting);
+  // shaders compile in parallel (KHR_parallel_shader_compile) before the room joins the scene, under the tone
+  // mapping set above: the first frame used to compile them one by one (3 s in the 2nd-floor hall, more in the attic)
+  const t = performance.now();
+  try { await renderer.compileAsync(r.group, camera, scene); } catch (e) { console.warn('compileAsync', e); }
+  console.info(`room ${r.name}: shaders ${((performance.now() - t) / 1000).toFixed(1)} s`);
+  if (room !== r) return;
+  scene.add(r.group);
   // glTF is Y-up: three x = blender x, three z = -blender y
   placePlayer(arrive || [c.spawn[0], 0, -c.spawn[1], c.spawnYaw || 0]);
   document.title = ROOMS[r.name].title + ' — прогулка';
@@ -586,15 +599,31 @@ function enterRoom(r, arrive) {
   for (const d of r.doors) prefetchRoom(d.to);
 }
 
-// the next rooms' files go into the HTTP cache in the background, so walking through a door is quick
-const prefetched = new Set();
-async function prefetchRoom(name) {
-  if (prefetched.has(name) || !ROOMS[name]) return; prefetched.add(name);
+// the next rooms' files go into the HTTP cache in the background, so walking through a door is quick.
+// One room at a time (its files together): three rooms sharing the line all arrived late; a door taken while a
+// prefetch runs cancels the other rooms' downloads, the target's keeps going (the loader then reads it from cache).
+const prefetched = new Set(), prefetchQ = [];
+let prefetching = null;          // { name, ac }
+function prefetchRoom(name) {
+  if (prefetched.has(name) || !ROOMS[name]) return;
+  prefetched.add(name); prefetchQ.push(name); prefetchNext();
+}
+async function prefetchNext() {
+  if (prefetching || !prefetchQ.length) return;
+  const name = prefetchQ.shift(), ac = new AbortController();
+  prefetching = { name, ac };
   try {
-    const dir = ROOMS[name].dir, cfg = await (await fetch(dir + 'scene.json', { cache: 'no-store' })).json();
+    const dir = ROOMS[name].dir, cfg = await (await fetch(dir + 'scene.json', { cache: 'no-store', signal: ac.signal })).json();
     const v = cfg.version ? '?v=' + cfg.version : '';
-    for (const f of [cfg.model, cfg.env, cfg.sky, ...cfg.lightmaps].filter(Boolean)) await fetch(dir + f + v).then(r => r.blob());
+    await Promise.all([cfg.model, cfg.env, cfg.sky, ...cfg.lightmaps].filter(Boolean)
+      .map(f => fetch(dir + f + v, { signal: ac.signal }).then(r => r.blob())));
   } catch (e) { prefetched.delete(name); }
+  prefetching = null; prefetchNext();
+}
+function prefetchCancel(keep) {
+  prefetchQ.length = 0;
+  if (prefetching && prefetching.name !== keep) prefetching.ac.abort();
+  for (const n of [...prefetched]) if (n !== keep && !(room && n === room.name)) prefetched.delete(n);
 }
 
 // black fade around the head + a progress bar in front of the eyes while the next room loads
@@ -622,6 +651,7 @@ let switching = false;
 async function switchRoom(to, viaDoor) {
   if (switching || !ROOMS[to] || (room && room.name === to)) return;
   switching = true; hover = null; showHover(null);
+  prefetchCancel(to);
   const from = room && room.name;
   await fadeTo(1);
   if (room) { unloadRoom(room); room = null; }
@@ -629,14 +659,20 @@ async function switchRoom(to, viaDoor) {
   try {
     const r = await loadRoom(to);
     const back = viaDoor && r.doors.find(d => d.to === from);
-    enterRoom(r, back && back.arrive);
+    await enterRoom(r, back && back.arrive);
   } finally {
     vrBarG.visible = false; if (!WATCH) badge.style.display = 'none';
     await fadeTo(0);
     switching = false;
   }
 }
-manager.onProgress = (url, done, total) => { bar.style.width = (100 * done / total) + '%'; vrBar(done / total); };
+// progress: the GLB's bytes are ~90% of a room, so the bar follows them (file count alone sat at 90% for most of the wait)
+let glbFrac = -1, itemFrac = 0;
+function showProgress() {
+  const f = glbFrac < 0 ? itemFrac : 0.9 * glbFrac + 0.1 * itemFrac;
+  bar.style.width = (100 * f) + '%'; vrBar(f);
+}
+manager.onProgress = (url, done, total) => { itemFrac = done / total; showProgress(); };
 
 camera.position.set(0, EYE, 0);
 
@@ -952,7 +988,7 @@ function startWatch(Peer) {
 {
   const start = ROOMS[Q.get('room')] ? Q.get('room') : 'bedroom';
   switching = true;
-  try { enterRoom(await loadRoom(start)); } finally { switching = false; }
+  try { await enterRoom(await loadRoom(start)); } finally { switching = false; }
 }
 Object.assign(window.__dbg, { pickDoor, switchRoom, showHover, floorAt, tryMove, followFloor, teleportArc });
 
